@@ -1,0 +1,799 @@
+\documentclass[12pt, letterpaper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage{minted}
+\usepackage{xcolor}
+\usepackage[
+  backend=biber,
+  style=authortitle,
+  autocite=footnote,
+]{biblatex}
+\addbibresource{references.bib}
+\usepackage{setspace}
+\onehalfspacing
+\setminted{
+    fontsize=\footnotesize,
+    breaklines=true,
+    linenos=true,
+    framesep=2mm,
+    baselinestretch=1
+}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta}
+\usepackage{hyperref}
+
+\newcommand{\todo}[1]{\noindent\textcolor{red}{\textbf{\Large TODO: #1}}}
+\newcommand{\note}[1]{\textcolor{red}{#1}}
+\newcommand{\rough}[1]{\textcolor{blue}{Rough Notes: #1}}
+\newcommand{\source}[1]{\textcolor{red}{\textbf{SOURCE: #1}}}
+
+\title{Implementation of Subrange Types in Programming Languages}
+\author{Josef Graf}
+% \date{\today}
+\date{November 21, 2025}
+\begin{document}
+\maketitle
+
+\newpage
+
+
+\section{Introduction}
+Subrange types are a powerful feature in various programming languages that allow programmers to define a new type that contains a subset of values from an existing type. Subrange types can be particularly useful when dealing with limited ranges of values, such as days of the week or course grades, and allow the compiler to generate assertions or optimized operations to ensure only the minimal amount of memory is used to store values of that type and that values remain within the defined range. In this paper, we explore the implementation of subrange types in several programming languages, including Ada, Pascal, and Zig, highlighting their syntax, semantics, memory management, and runtime behavior.
+
+\section{Integer Subrange Types}
+Integer subrange types define integer types restricted to a specified range of values. For example, a subrange type for possible course grades using the 12-point scale would only allow values from 0 to 12. By using this information, the compiler can enforce constraints on operations involving these types, ensuring that values remain within their defined ranges. Integer subrange types can also optimize memory usage by allocating only the necessary number of bits to represent the valid range of values. In our grade example, we only need 4 bits to represent values from 0 to 12, instead of the typical 32 or 64 bits used for general-purpose integer types.
+
+\subsection{Ada}
+Ada's subrange types are defined with the \texttt{range} keyword and are assigned a machine integer type as their base type, typically 8, 16, 32, 64, or 128 bits, depending on the maximum size of the defined range. Subrange types are limited by the platform-dependent constants \texttt{System.Min\_Int} and \texttt{System.Max\_Int}, which, for GNAT, defines a 128-bit signed integer.\autocite{ada-numerics}
+\begin{minted}{ada}
+type Grade is range 0 .. 12;
+-- Output the size in bits of the Grade subtype
+Put_Line(Grade'Image(Grade'Size)); -- 4
+-- Output the size in bits of the base type
+Put_Line(Grade'Image(Grade'Base'Size)); -- Platform dependent, typically 8, 16, 32, 64, or 128
+\end{minted}
+Ada then performs compile-time and runtime checks to ensure that values assigned to subrange types are within the defined range, raising exceptions if violations occur.\autocite{ada-numerics}
+\begin{minted}{ada}
+D : Grade := 10; -- Valid assignment
+D := 15; -- Raises CONSTRAINT_ERROR at runtime
+\end{minted}
+Arithmetic operations and memory are inherited from the base type.\autocite{ada-numerics}
+\begin{minted}{ada}
+D := D + 2; -- Valid operation, D now holds 12
+D := D + 3; -- Raises CONSTRAINT_ERROR at runtime
+\end{minted}
+Ada also allows creating arrays with subrange types as indexes, which enables it to optimize away bounds checking for array accesses when the index value is known to be within the defined range.\autocite{ada-arrays}
+\begin{minted}{ada}
+type Grade_Array is array (Grade) of Integer;
+Grades : Grade_Array;
+D : Grade := 5;
+Grades(D) := 95; -- No bounds checking needed
+Grades(15) := 85; -- Raises CONSTRAINT_ERROR at runtime
+for I in Grade loop
+    Put_Line(Integer'Image(Grades(I))); -- No bounds checking needed
+end loop;
+\end{minted}
+The following is a summary of experiments conducted to understand Ada's implementation of overflow and range checks for subrange types, completed using the x86-64 gnat 15.2 compiler on \href{https://godbolt.org/}{Compiler Explorer}. For all the following experiments, the following Ada code was used with noted changes to the range endpoints and to the operation completed.
+\begin{minted}{ada}
+procedure Example is 
+    type Test is range R; -- R is changed per experiment
+    D : Test;
+begin
+    D := E; -- E is changed per experiment;
+end Example;
+\end{minted}
+All assembly examples are simplified and follow the same basic format with \texttt{eax} containing the value of \texttt{D} before the operation, \texttt{al} containing the intermediate result (output from \texttt{add}, \texttt{sub}, etc.), \texttt{.range\_error} being the label for code to raise a range error, \texttt{.overflow\_error} being the label for code to raise an overflow error, and \texttt{.return} being the label for storing the result and returning from the procedure.\\
+\textbf{Experiment 1: 0 .. 12, D + 2}\\
+Ada recognizes that the lower bound is zero and uses a sign flag (SF) check rather than performing a comparison with the lower bound; however, it does not seem to recognize that addition by a statically known positive integer cannot cause underflow, so it still includes this redundant check. Since the operation cannot overflow the underlying machine integer type, it only compares against the upper bound.
+\begin{minted}{asm}
+    add     eax, 2 # add 2
+    test    al, al # set SF if negative
+    js      .range_error # if SF = 1, range error
+    cmp     al, 12 # compare with upper bound
+    jle     .return # if less than or equal, store result
+.range_error:
+    # omitted for brevity
+\end{minted}
+\textbf{Experiment 2: 0 .. 12, D + 15}\\
+Ada recognizes that 15 is outside the range at compile-time and generates code to raise a range error without performing any arithmetic.\\
+\textbf{Experiment 3: 2 .. 12, D + 2}\\
+Since the lower bound is greater than 0, Ada cannot use a sign flag check and must perform a comparison with the lower bound.
+\begin{minted}{asm}
+    add     eax, 2
+    cmp     al, 1 # bound is < 2, or <= 1 which is used here
+    jle     .range_error # if less than or equal to lower bound, range error
+    cmp     al, 12
+    jle     .return
+.range_error:
+    # omitted for brevity
+\end{minted}
+\textbf{Experiment 4: 0 .. 12, D - 2}\\
+Ada does not recognize that subtraction by a statically known positive integer cannot cause overflow, so it still includes the redundant upper-bound check.
+\begin{minted}{asm}
+    sub     eax, 2 # subtract 2
+    test    al, al
+    js      .range_error
+    cmp     al, 12
+    jle     .return
+.range_error:
+    # omitted for brevity
+\end{minted}
+\textbf{Experiment 5: 2 .. 12, D - 2}\\
+Since the lower bound is greater than 0, Ada cannot use a sign flag check and must perform a comparison with the lower bound.
+\begin{minted}{asm}
+    sub     eax, 2
+    cmp     al, 1 # bound is < 2, or <= 1 which is used here
+    jle     .range_error
+    cmp     al, 12
+    jle     .return
+.range_error:
+    # omitted for brevity
+\end{minted}
+\textbf{Experiment 6: 0 .. 12, D + D}\\
+Ada treats this no differently than adding a constant, so assembly has been omitted for brevity.\\
+\textbf{Experiment 7: 0 .. 12, D - D}\\
+Ada recognizes that subtracting a value from itself will always yield 0, and thus optimizes the operation away entirely, directly assigning 0 to the variable.\\
+\textbf{Experiment 8: 2 .. 12, D - D}\\
+Ada recognizes that subtracting a value from itself will always yield 0, but since the lower bound is 2, it generates code to raise a range error.\\
+\textbf{Experiment 9: 0 .. 12, D * 2 AND D * 3}\\
+Ada recognizes that multiplying by 2 or 3 is slower than adding the value to itself multiple times, so it optimizes the multiplication into a series of additions. Since the operation cannot overflow the underlying machine integer type, it performs the same range checks as in Experiment 1.\\
+\textbf{Experiment 10: 0 .. 12, D * 4}\\
+Ada recognizes that 4 is a multiple of 2, so it multiplies by shifting left twice. Since the operation cannot overflow the underlying machine integer type, it performs the same range checks as in Experiment 1.
+\begin{minted}{asm}
+    sal     eax, 2 # shift left by 2 (multiply by 4)
+    test    al, al
+    js      .range_error
+    cmp     al, 12
+    jle     .return
+.range_error:
+    # omitted for brevity
+\end{minted}
+\textbf{Experiment 11: 0 .. 12, D * 15}\\
+Ada recognizes that multiplying by 15 can cause overflow of the underlying machine integer type (in this case, an 8-bit integer), so it first checks whether overflow is guaranteed before performing the multiplication and subsequent range checks.
+\begin{minted}{asm}
+    cmp     eax, -8 # check if < -8 to avoid overflow
+    jl      .overflow_error # raise overflow error if less than -8
+    cmp     eax, 8 # check if > 8 to avoid overflow
+    jle     .safe # if less than or equal to 8, safe to multiply
+.overflow_error:
+    # omitted for brevity
+.safe:
+    mov     edx, eax
+    sal     eax, 4 # multiply by 16
+    sub     eax, edx # subtract D (multiply by 15)
+    test    al, al
+    js      .range_error
+    cmp     al, 12
+    jle     .return
+.range_error:
+    # omitted for brevity
+\end{minted}
+\textbf{Experiment 12: 0 .. 4, D * D}\\
+Ada recognizes that multiplying two values in the range 0 to 4 can never overflow the underlying machine integer type (in this case, an 8-bit integer), so it performs the multiplication directly, followed by the typical range checks we have seen in previous experiments.
+\begin{minted}{asm}
+    imul    eax, eax # multiply D * D
+    test    al, al
+    js      .L2
+    cmp     al, 4
+    jle     .L3
+.range_error:
+    # omitted for brevity
+\end{minted}
+\textbf{Experiment 13: 0 .. 12, D * D}\\
+Ada recognizes that multiplying two values in the range 0 to 12 can overflow the underlying machine integer type, so it first multiplies and then checks for overflow before performing the typical range checks we have seen in previous experiments. Ada outputs this same code for any range where the multiplication can overflow the underlying machine integer type, but where the upper and lower bounds are still smaller than those of the underlying type.
+\begin{minted}{asm}
+    mov     edx, 0
+    movzx   eax, BYTE PTR [rbp-1] # store D in eax
+    imul    BYTE PTR [rbp-1] # multiply D * D, stored in al
+    jno     .no_overflow
+    mov     edx, 1 # set overflow flag
+.no_overflow:
+    mov     ecx, eax # store result in ecx
+    mov     eax, edx # 
+    test    al, al # set zero flag (ZF=1) if no overflow
+    je      .range_checks # if no overflow, skip overflow error
+.overflow_error:
+    # omitted for brevity
+.range_checks:
+    mov     eax, ecx # restore result to eax
+    test    al, al
+    js      .range_error
+    cmp     al, 12
+    jle     .return
+.range_error:
+    # omitted for brevity
+\end{minted}
+\textbf{Experiment 14: -128 .. 4, D * D}\\
+Ada recognizes that multiplying two values in this range can overflow the underlying machine integer type. However, it also recognizes that -128 is the minimum value for an 8-bit signed integer and thus excludes a lower-bound check. Otherwise, the assembly is identical to Experiment 13.\\
+\textbf{Experiment 15: -128.. 127, D * D}\\
+Ada recognizes that the range matches that of the underlying machine integer type (an 8-bit signed integer), so it performs the multiplication directly, followed by a single overflow check, omitting the range checks entirely.
+\begin{minted}{asm}
+    mov     edx, 0
+    movzx   eax, BYTE PTR [rbp-1]
+    imul    BYTE PTR [rbp-1]
+    jno     .no_overflow
+    mov     edx, 1
+.no_overflow:
+    test    dl, dl # set ZF if no overflow
+    je      .return
+.overflow_error:
+    # omitted for brevity
+\end{minted}
+\textbf{Experiment 16: 0 .. 12, D / 2}\\
+Ada recognizes that division by two cannot overflow or underflow the range or underlying machine integer type, so it performs the division and omits all checks.
+\begin{minted}{asm}
+    mov     edx, eax
+    shr     dl, 7 # arithmetic shift right by 7 to get sign bit
+    add     eax, edx # add sign bit to eax
+    sar     al # arithmetic shift right by 1 (divide by 2)
+\end{minted}
+\textbf{Experiment 17: 2 .. 12, D / 2}\\
+Ada recognizes that division by two cannot overflow or underflow the underlying machine integer type. However, if D is 2, the result will be 1, which is outside the defined range, so it includes a range check after performing the division.
+\begin{minted}{asm}
+        movzx   eax, BYTE PTR [rbp-1] # tmp99, d
+        mov     edx, eax
+        shr     dl, 7 # get sign bit
+        add     eax, edx # add sign bit to eax
+        sar     al # divide by 2
+        cmp     al, 1
+        jle     .range_error
+        cmp     al, 12
+        jle     .return
+.range_error:
+        # omitted for brevity
+\end{minted}
+\textbf{Experiment 18: 0 .. 12, D / D}\\
+Ada recognizes that, since D can be 0, division by D can cause a division-by-zero error, so it includes a check before performing the division. Since dividing a value by itself cannot overflow or underflow the range or underlying machine integer type.
+\begin{minted}{asm}
+    cmp     BYTE PTR [rbp-1], 0 # check for division by zero
+    jne     .no_div_by_zero
+.div_by_zero_error:
+    # omitted for brevity
+.no_div_by_zero:
+    movzx   edx, BYTE PTR [rbp-1] # move D to edx
+    movsx   ax, dl # move D to ax
+    idiv    dl # divide ax by dl, result in al
+\end{minted}
+\textbf{Experiment 19: 2 .. 12, D / D}\\
+Ada does not recognize that since the lower bound is 2, this division will always result in 1 and thus will never be in range. However, it does recognize that since zero is not in the range, division by zero is impossible, and omits that check.
+\begin{minted}{asm}
+    movzx   edx, BYTE PTR [rbp-1] # tmp101, d
+    movsx   ax, dl
+    idiv    dl
+    cmp     al, 1
+    jle     .range_error
+    cmp     al, 12
+    jle     .return
+.range_error:
+    # omitted for brevity
+\end{minted}
+\textbf{Experiment 20: 0 .. 18446744073709551650, D + 2}\\
+Since the upper bound is greater than the maximum 64-bit value, Ada needs to use a 128-bit integer as the underlying machine integer type. To do so, it splits the value into two 64-bit parts and performs the addition using the \texttt{add} and \texttt{adc} instructions to handle the carry between the two parts.
+\begin{minted}{asm}
+    mov     rax, QWORD PTR [rbp-32] # load the lower 64 bits of D
+    mov     rdx, QWORD PTR [rbp-24] # load the upper 64 bits of D
+    add     rax, 2 # add 2 to the lower 64 bits
+    adc     rdx, 0 # add carry to the upper 64 bits
+    test    rdx, rdx # set SF if negative
+    js      .range_error # if SF = 1, range error
+    mov     ecx, 34 # the lower 64 bits of the upper bound
+    mov     ebx, 1 # the upper 64 bits of the upper bound
+    cmp     rcx, rax # compare lower 64 bits, set CF if rax > rcx
+    sbb     rbx, rdx # rbx - (rdx + CF), will underflow if rdx > rbx or (rdx == rbx and CF = 1)
+    jge     .return # if rdx < rbx or (rdx == rbx and CF = 0), store result
+.range_error:
+    # omitted for brevity
+\end{minted}
+\textbf{Experiment 21: 2 .. 18446744073709551650, D - 2}\\
+Ada performs the same 128-bit addition as in Experiment 20, but since the lower bound is greater than 0, it cannot use a sign flag check and must compare against the lower bound.
+\begin{minted}{asm}
+    mov     rax, QWORD PTR [rbp-32] # load the lower 64 bits of d
+    mov     rdx, QWORD PTR [rbp-24] # load the upper 64 bits of d
+    add     rax, -2 # add -2 to the lower 64 bits
+    adc     rdx, -1 # add -1 to the upper 64 bits if there was not a carry
+    mov     esi, 1 # the lower 64 bits of the lower bound
+    mov     ecx, 0 # the upper 64 bits of the lower bound
+    cmp     rsi, rax # compare lower 64 bits, set CF if rax > rsi
+    sbb     rcx, rdx # rcx - (rdx + CF), will underflow if rdx > rcx or (rdx == rcx and CF = 1)
+    jge     .range_error
+    mov     ecx, 34 # the lower 64 bits of the upper bound
+    mov     ebx, 1 # the upper 64 bits of the upper bound
+    cmp     rcx, rax # compare lower 64 bits, set CF if rax > rcx
+    sbb     rbx, rdx # rbx - (rdx + CF), will underflow if rdx > rbx or (rdx == rbx and CF = 1)
+    jge     .return
+.range_error:
+    # omitted for brevity
+\end{minted}
+\subsubsection*{Summary:}
+From these experiments, we can summarize Ada's implementation of subrange types as follows:
+\begin{itemize}
+	\setlength\itemsep{0em}
+	\item If the result of an operation can overflow the underlying machine integer type, Ada includes overflow checks either before (if an operand is statically known) or after performing the operation (if both operands are not statically known); otherwise, it only includes range checks after the operation.
+	\item If the lower bound of the subrange is 0, Ada uses a sign flag check to optimize the lower bound check; otherwise, it performs a comparison with the lower bound.
+	\item For addition and subtraction by a statically known positive integer, Ada does not optimize away redundant checks for underflow or overflow.
+	\item For multiplication by a statically known integer, Ada optimizes the operation into a series of additions or shifts where possible.
+	\item For division by a statically known positive integer, Ada omits all checks if the result is guaranteed to be within the defined range; otherwise, it includes range checks after the operation.
+	\item For division by a variable, Ada includes a check for division by zero if 0 is part of the range; otherwise, it omits this check.
+	\item For multiplication of two variables, Ada includes overflow checks before the operation if the multiplication can overflow the underlying machine integer type; otherwise, it omits these checks.
+	\item For ranges larger than the maximum size of a machine integer type, Ada uses a 128-bit integer type composed of two 64-bit parts to perform arithmetic and checks.
+\end{itemize}
+
+\subsection{Pascal}
+Pascal also supports subrange types via the range operator in type definitions.\autocite{pascal-subranges}
+\begin{minted}{pascal}
+type Grade = 0 .. 12;
+\end{minted}
+Pascal does perform compile-time checks for assignment; however, these checks are only warnings unless range checking is explicitly enabled for the program. If range checking is enabled, arithmetic operations and assignments are checked at runtime, raising an error if a value falls outside the defined range.\autocite{pascal-subranges}
+\begin{minted}{pascal}
+var
+    D: Grade;
+begin
+    D := 10; // Valid assignment
+    D := 15; // Undefined behavior if range checks are off, runtime error if on
+end;
+\end{minted}
+Arithmetic operations on subrange types in Pascal are performed using the base integer type; depending on the size, this is either a 16-, 32-, or 64-bit integer. Pascal does not support integer sizes larger than 64 bits.\autocite{pascal-subranges}
+\begin{minted}{pascal}
+D := D + 2; // Valid operation
+D := D + 3; // Undefined behavior if range checks are off, runtime error if on
+\end{minted}
+Pascal also allows creating arrays using subrange types as indexes. When using a distinct type (such as \texttt{Grade}) as an index, Pascal performs compile-time bounds checking to ensure that the index is in range. However, if the array is declared with an anonymous range (such as \texttt{0 .. 12}), Pascal does not perform any bounds checking unless range checks are enabled.\autocite{pascal-arrays}
+\begin{minted}{pascal}
+var
+    Grades: array[Grade] of Integer;
+    D: Grade;
+begin
+    D := 5;
+    Grades[D] := 95; // No bounds checking unless range checks are on
+    Grades[15] := 85; // Undefined behavior if range checks are off, runtime error if on
+    for D in Grade do
+        WriteLn(Grades[D]); // No bounds checking unless range checks are on
+end;
+\end{minted}
+The following is a summary of experiments conducted to understand Pascal's implementation of overflow and range checks for subrange types, completed using the x86-64 fpc 3.2.2 compiler on \href{https://godbolt.org/}{Compiler Explorer}. For all the following experiments, the following Pascal code was used, with noted changes to the range endpoints and the operation performed.
+\begin{minted}{pascal}
+unit output;
+{$RANGECHECKS on}
+interface
+type Test = R; // R is changed per experiment
+function Func(D: Test): Test;
+implementation
+function Func(D: Test): Test;
+begin
+    Func := E is changed per experiment;
+end;
+end.
+\end{minted}
+All assembly examples are simplified and follow the same basic format as Ada; however, the assembly generated by Pascal uses AT\&T syntax rather than Intel syntax.
+\textbf{Experiment 1: 0 .. 12, D + 2}\\
+Pascal recognizes that the lower bound is zero and only includes an upper bound check. In addition, it uses the \texttt{lea} instruction to perform addition rather than the \texttt{add} instruction.
+\begin{minted}{asm}
+    leaq    2(%rax),%rbx # rbx = D + 2
+    movq    %rbx,%rax # move result to rax
+    cmpq    $12,%rax # compare with upper bound
+    jbe     .return
+.range_error:
+    # omitted for brevity
+\end{minted}
+\textbf{Experiment 2: 0 .. 12, D + 15}\\
+Pascal does not recognize that 15 is outside the range at compile-time and performs the addition identically to Experiment 1.\\
+\textbf{Experiment 3: 2 .. 12, D + 2}\\
+Pascal recognizes that the lower bound is greater than one and thus normalizes the value to the range \texttt{0 .. 10} before performing the upper bound check.
+\begin{minted}{asm}
+    leaq    2(%rax),%rbx
+    movq    %rbx,%rax
+    subq    $2,%rax # subtract lower to normalize to 0 .. 10
+    cmpq    $10,%rax # compare with upper bound - lower bound
+    jbe     .return
+.range_error:
+    # omitted for brevity
+\end{minted}
+\textbf{Experiment 4: 0 .. 12, D - 2}\\
+Pascal performs the subtraction, then includes the same upper bound check as in Experiment 1.
+\begin{minted}{asm}
+    subq    $2,%rbx # rbx = D - 2
+    movq    %rbx,%rax
+    cmpq    $12,%rax
+    jbe     .return
+.range_error:
+    # omitted for brevity
+\end{minted}
+\textbf{Experiment 5: 2 .. 12, D - 2}\\
+Pascal performs the subtraction and then normalizes the result to \texttt{0 .. 10} by subtracting two from the result before performing the upper bound check.
+\begin{minted}{asm}
+    subq    $2,%rbx
+    movq    %rbx,%rax
+    subq    $2,%rax
+    cmpq    $10,%rax
+    jbe     .return
+.range_error:
+    # omitted for brevity
+\end{minted}
+\textbf{Experiment 6: -2 .. 12, D + 2 AND D - 2}\\
+Pascal performs the same operations as in Experiments 3 and 5; however, rather than normalizing to \texttt{0 .. 10}, it normalizes to \texttt{0 .. 14} by subtracting -2 from the result before performing the upper bound check.\\
+\textbf{Experiment 7: 0 .. 12, D + D}\\
+Pascal loads D twice and otherwise performs identical operations as in Experiment 1.
+\begin{minted}{asm}
+    movzbl  -8(%rbp),%edx # load D into edx
+    movzbl  -8(%rbp),%eax # load D into eax
+    leaq    (%rdx,%rax),%rbx # rbx = D + D
+    movq    %rbx,%rax
+    cmpq    $12,%rax
+    jbe     .return
+.range_error:
+        # omitted for brevity
+\end{minted}
+\textbf{Experiment 8: 0 .. 12, D - D}\\
+Pascal does not recognize that subtracting a value from itself will always yield 0, and thus performs a subtraction operation.
+\begin{minted}{asm}
+    movzbl  -8(%rbp),%ebx # load D into ebx
+    movzbl  -8(%rbp),%eax # load D into eax
+    subq    %rax,%rbx # rbx = D - D
+    movq    %rbx,%rax
+    cmpq    $12,%rax
+    jbe     .return
+.range_error:
+    # omitted for brevity
+\end{minted}
+\textbf{Experiment 9: 2 .. 12, D - D}\\
+Pascal does not recognize that this operation will always yield 0, which is outside the defined range, and thus performs the full subtraction operation followed by normalization and an upper bound check.\\
+\textbf{Experiment 10: 0 .. 12, D * 2}\\
+Pascal recognizes that multiplying by 2 can be optimized into a single shift operation and performs the same range checks as in Experiment 1.
+\begin{minted}{asm}
+    movq    %rax,%rbx
+    shlq    $1,%rbx # rbx = D * 2
+    movq    %rbx,%rax
+    cmpq    $12,%rax
+    jbe     .return
+.range_error:
+    # omitted for brevity
+\end{minted}
+\textbf{Experiment 11: 0 .. 12, D * 3}\\
+Pascal performs multiplication by 3 using the \texttt{imul} instruction and performs the same range checks as in Experiment 1.
+\begin{minted}{asm}
+    movzbl  -8(%rbp),%ebx # load D into ebx
+    imulq   $3,%rbx # rbx = D * 3
+    movq    %rbx,%rax
+    cmpq    $12,%rax
+    jbe     .return
+.range_error:
+    # omitted for brevity
+\end{minted}
+\textbf{Experiment 12: 0 .. 12, D * D}\\
+\begin{minted}{asm}
+    movzbl  -8(%rbp),%ebx # load D into ebx
+    movzbl  -8(%rbp),%eax # load D into eax
+    imulq   %rax,%rbx # rbx = D * D
+    movq    %rbx,%rax
+    cmpq    $12,%rax
+    jbe     .return
+.range_error:
+    # omitted for brevity
+\end{minted}
+\textbf{Experiment 13: -128 .. 4, D * D}\\
+Pascal performs the same operations as in Experiment 12; however, it normalizes the result to \texttt{0 .. 132} by subtracting -128 from the result before performing the upper bound check.\\
+\textbf{Experiment 14: -128.. 127, D * D}\\
+Pascal performs the same operations as in Experiment 12; however, it normalizes the result to \texttt{0 .. 255} by subtracting -128 from the result before performing the upper bound check.\\
+\textbf{Experiment 15: 0 .. 12, D div 2}\\
+\begin{minted}{asm}
+    movq    %rax,%rbx # move D to rbx
+    movq    %rbx,%rax # move D back to rax
+    shrq    $63,%rax # get sign bit
+    addq    %rax,%rbx # add sign bit to rbx
+    sarq    $1,%rbx # rbx = D div 2
+    movq    %rbx,%rax
+    cmpq    $12,%rax
+    jbe     .return
+.range_error:
+    # omitted for brevity
+\end{minted}
+\textbf{Experiment 16: 2 .. 12, D div 2}\\
+Pascal performs the same operations as in Experiment 15; however, it normalizes the result to \texttt{0 .. 10} by subtracting two from the result before performing the upper bound check.\\
+\textbf{Experiment 17: 0 .. 12, D div D}\\
+Pascal does not include a check for division by zero and performs the division directly, followed by the typical range checks we have seen in previous experiments.
+\begin{minted}{asm}
+    movzbl  -8(%rbp),%eax # load D into eax
+    movzbl  -8(%rbp),%ecx # load D into ecx
+    cqto # sign extend eax to edx:eax
+    idivq   %rcx # divide edx:eax by rcx, result in edx:eax
+    movq    %rax,%rbx
+    movq    %rbx,%rax
+    cmpq    $12,%rax
+    jbe     .return
+.range_error:
+    # omitted for brevity
+\end{minted}
+\textbf{Experiment 18: 2 .. 12, D div D}\\
+Pascal performs the same operations as in Experiment 17; however, it normalizes the result to \texttt{0 .. 10} by subtracting two from the result before performing the upper-bound check.\\
+\textbf{Experiment 19: 0 .. 4294967296}\\
+Interestingly, while Pascal supports 64-bit integers, including subrange types up to 64 bits in length, it does not perform any range checks for ranges where either endpoint exceeds 32 bits. For signed subranges (those that include negative values) with a lower bound less than -2,147,483,648 ($-2^{31}$) or an upper bound greater than 2,147,483,647 ($2^{31}-1$), no range checks are performed. For unsigned subranges (those that only include non-negative values), this means that if the upper bound is greater than 4,294,967,295 ($2^{32}-1$), no range checks are performed.
+\subsubsection*{Summary:}
+From these experiments, we can summarize Pascal's implementation of enumerated subrange types as follows:
+\begin{itemize}
+	\setlength\itemsep{0em}
+	\item If the lower bound of the subrange is 0, Pascal uses only an upper bound check.
+	\item If the lower bound of the subrange is nonzero, Pascal normalizes the value to a range starting at zero before performing the upper bound check.
+	\item Pascal does not check for overflow at all; only range checks are performed. Since all operations are performed using 64-bit integers, overflow is caught by the range checks, and since Pascal performs no range checks for subranges larger than 32 bits, overflow and range errors are not caught when using such subranges.
+	\item Pascal does not optimize away redundant checks, nor does it optimize operations that are guaranteed to statically increase or decrease values to only check the necessary bounds.
+	\item Pascal does not recognize operations that will always yield a constant result or that will always fail, and performs the operation followed by range checks.
+\end{itemize}
+
+\subsection{Zig}
+While Zig does not provide support for subrange types in the same way as Ada or Pascal, it does allow defining integer types with arbitrary bit widths (up to 65535 bits) using type literals like \texttt{i4} for a signed 4-bit integer or \texttt{u4} for an unsigned 4-bit integer or through the builtin function \texttt{@intType}.\autocite{zig-reference}
+\begin{minted}{zig}
+const SmallInt = i4;
+const UnsignedSmallInt = u4;
+const AnotherSmallInt = @intType(false, 4); // unsigned 4-bit integer
+\end{minted}
+Zig performs compile-time checks on assignments and arithmetic operations when the values are known at compile time. In debug mode, Zig performs runtime overflow checks and panics if a value is out of range. When in release mode, Zig does not include range checks, and because integer types are represented as machine integers, the result may contain additional bits, leading to silent overflow.\autocite{zig-reference}
+\begin{minted}{zig}
+var d: SmallInt = 10; // Valid assignment
+d = 15; // Causes compile-time error
+\end{minted}
+Arithmetic operations on these types are performed using the base integer type if it is small enough (8, 16, 32, or 64 bits, depending on the size), otherwise using arbitrary-precision integers.\autocite{zig-reference}
+\begin{minted}{zig}
+d = d + 2; // Valid operation
+d = d + 5; // Causes runtime panic in debug mode, overflow in release mode
+\end{minted}
+In Zig, overflow and division-by-zero checks are considered safety-checked Illegal Behavior, meaning they are only checked in debug and release-safe modes. In release-fast or release-small builds, these checks are omitted for performance, and the program may exhibit undefined behavior if such an operation occurs.\autocite{zig-reference} The following is a summary of experiments conducted to understand Zig's implementation of overflow and range checks for arbitrary bit-width integer types, completed using the x86-64 zig 0.15.2 compiler on \href{https://godbolt.org/}{Compiler Explorer} in debug mode. For all the following experiments, the following Zig code was used with noted changes to the type and to the operation completed.
+\begin{minted}{zig}
+pub fn main() void {
+    var D: T = 0; // T is changed per experiment
+    D = E; // E is changed per experiment
+}
+\end{minted}
+All assembly examples are simplified and follow the same basic format as Ada.
+\textbf{Experiment 1: i4, D + 2}\\
+Zig performs the addition by first loading D into a register, then shifting left and right to clear the high bits, performing the addition, and then checking for overflow by comparing the full 8-bit result with a cleaned 4-bit result.
+\begin{minted}{asm}
+    mov     cl, byte ptr [rbp - 2] # load D into cl
+    shl     cl, 4 # shift left to clear high bits
+    sar     cl, 4 # shift right to restore low bits
+    add     cl, 2 # add 2
+    mov     byte ptr [rbp - 3], cl # store result
+    mov     al, cl # load result into al
+    shl     al, 4
+    sar     al, 4
+    sub     al, cl # subtract full result (cl) from 4-bit result (al)
+    setne   al # set al to 1 if not equal (cl overflowed)
+    test    al, 1 # set ZF if no overflow
+    jne     .overflow_error # if overflow, panic
+    jmp     .return # no overflow, return
+.overflow_error:
+    # omitted for brevity
+\end{minted}
+\textbf{Experiment 2: i4, D + 20}\\
+Zig recognizes at compile-time that 20 does not fit in an i4 and raises a compile-time error.\\
+\textbf{Experiment 3: u4, D + 2}\\
+Zig performs addition in the same way as in Experiment 1; however, since the type is unsigned, it uses a different method to check for overflow: checking whether any of the high bits are set after the addition.
+\begin{minted}{asm}
+    mov     al, byte ptr [rbp - 1]
+    and     al, 15 # clear high bits
+    add     al, 2 # add 2
+    mov     byte ptr [rbp - 2], al # store result
+    shr     al, 4 # shift right to check high bits
+    test    al, 1 # set ZF if no high bits set
+    jne     .overflow_error # if high bits set, panic
+    jmp     .return
+.overflow_error:
+    # omitted for brevity
+\end{minted}
+\textbf{Experiment 4: u4, D + 20}\\
+Zig recognizes at compile-time that 20 does not fit in a u4 and raises a compile-time error.\\
+\textbf{Experiment 5: i4, D - 2}\\
+Zig performs an identical sequence of operations as in Experiment 1 but with \texttt{add cl, -2} instead of \texttt{add cl, 2}.\\
+\textbf{Experiment 6: i4, D + D}\\
+Zig loads D twice and otherwise performs identical operations as in Experiment 1.
+\begin{minted}{asm}
+    mov     al, byte ptr [rbp - 1]
+    mov     cl, al # copy D to cl
+    shl     al, 4
+    sar     al, 4
+    shl     cl, 4
+    sar     cl, 4
+    add     cl, al # cl = D + D
+    mov     byte ptr [rbp - 2], cl
+    mov     al, cl
+    shl     al, 4
+    sar     al, 4
+    sub     al, cl
+    setne   al
+    test    al, 1
+    jne     .overflow_error
+    jmp     .return
+.overflow_error:
+    # omitted for brevity
+\end{minted}
+\textbf{Experiment 7: u4, D + D}\\
+Zig loads D twice and otherwise performs identical operations as in Experiment 3.
+\begin{minted}{asm}
+    mov     cl, byte ptr [rbp - 1]
+    mov     al, cl
+    and     cl, 15
+    and     al, 15
+    sub     al, cl
+    mov     byte ptr [rbp - 2], al
+    test    al, -16
+    setne   al
+    test    al, 1
+    jne     .overflow_error
+    jmp     .return
+.overflow_error:
+    # omitted for brevity
+\end{minted}
+\textbf{Experiment 8: i4, D * 2}\\
+Zig optimizes multiplication by two into a single addition operation \texttt{add cl, cl} and otherwise performs identical operations as in Experiment 1.\\
+\textbf{Experiment 9: i4, D * 3}\\
+Zig performs multiplication by 3 using the \texttt{lea} instruction to compute \texttt{D + 2 * D} and otherwise performs identical operations as in Experiment 1.
+\begin{minted}{asm}
+    mov     al, byte ptr [rbp - 1]
+    shl     al, 4
+    sar     al, 4
+    movzx   ecx, al # extend D into ecx
+    mov     eax, ecx # move D into eax
+    lea     eax, [rax + 2*rax] # eax = D * 3
+    mov     cl, al
+    mov     byte ptr [rbp - 2], cl
+    mov     al, cl
+    shl     al, 4
+    sar     al, 4
+    sub     al, cl
+    setne   al
+    test    al, 1
+    jne     .overflow_error
+    jmp     .return
+\end{minted}
+\textbf{Experiment 10: i4, D * 4}\\
+Zig performs multiplication by 4 using a single shift operation \texttt{shl cl, 2} and otherwise performs identical operations as in Experiment 1.\\
+\textbf{Experiment 11: i4, D * D}\\
+Zig performs multiplication using the \texttt{mul} instruction and otherwise performs identical operations as in Experiment 6.\\
+\textbf{Experiment 12: u4, D * D}\\
+Zig performs multiplication using the \texttt{mul} instruction and otherwise performs identical operations as in Experiment 7.\\
+\subsubsection*{Summary:}
+From these experiments, we can summarize Zig's implementation of arbitrary bit-width integer types as follows:
+\begin{itemize}
+	\setlength\itemsep{0em}
+	\item Zig performs compile-time checks on assignments and arithmetic operations when the values are known at compile time.
+	\item In debug mode, Zig performs runtime checks for overflow and causes a panic if a value is out of range. In release mode, these checks are omitted, and overflow may occur silently.
+	\item Arithmetic operations on these types are performed using a machine integer type if small enough (8, 16, 32, or 64 bits, depending on the size).
+	\item Zig optimizes certain arithmetic operations, such as multiplication by constants, into more efficient sequences of instructions
+\end{itemize}
+
+\section{Enumerated Types}
+Enumerated types, on the other hand, allow defining a type with a distinct set of named values. For example, an enumerated type for days of the week can be defined with values like Monday, Tuesday, etc. Enumerated types improve code readability and maintainability by using meaningful names instead of magic numbers or other numeric values. Similar to integer subrange types, enumerated types can also optimize memory usage by allocating only the necessary number of bits to represent the valid set of values. In our days of the week example, only 3 bits are needed to represent the 7 days, rather than using a full byte or larger integer type.
+
+\subsection{Ada}
+Ada allows defining enumerated types using the \texttt{type} keyword followed by a list of named values. Each value in an enumerated type is assigned an integer position value starting from 0 and incrementing by 1 in order of definition.\autocite{ada-types}
+\begin{minted}{ada}
+type Day is (Monday, Tuesday, Wednesday, Thursday, Friday, Saturday, Sunday);
+\end{minted}
+Ada enumerated types also have an internal code that represents the values in memory. By default, Ada sets the internal code to match the position value, but the programmer can explicitly set the internal code for each value if desired.\autocites{ada-types}{ada-type-representations}
+\begin{minted}{ada}
+for Day is (Monday => 1, Tuesday => 2, Wednesday => 3, Thursday => 4, Friday => 5, Saturday => 6, Sunday => 7);
+\end{minted}
+Ada also allows defining subrange types based on enumerated types, e.g., a subtype for workdays.\autocite{ada-types}
+\begin{minted}{ada}
+subtype WorkDays is Day range Monday .. Friday;
+\end{minted}
+Ada performs compile-time checks to ensure that only valid enumerated values are assigned to variables of the enumerated type.
+\begin{minted}{ada}
+D : Day := Monday; -- Valid assignment
+D := Day'Val(10); -- Raises Constraint_Error at runtime
+\end{minted}
+Arithmetic operations are not directly supported on enumerated types, but they can be converted to their underlying integer representation for such operations.
+\begin{minted}{ada}
+D := Day'Val(D'Pos(D) + 1); -- Advances to the next day
+\end{minted}
+
+\subsection{Pascal}
+Pascal allows defining enumerated types using the \texttt{type} keyword followed by a list of named values. Each value in an enumerated type is assigned an integer ordinal value starting from 0 and incrementing by 1 in order of definition. This ordinal value represents the enumerated value in memory and can be overridden by explicitly assigning integer values to a specific variant. Finally, enumerated types in Pascal use an underlying integer type to represent the values, which is either 1, 2, or 4 bytes depending on the number of variants defined in the enumerated type.\autocite{pascal-enums}
+\begin{minted}{pascal}
+type Day = (Monday = 0, Tuesday, Wednesday, Thursday, Friday = 4, Saturday, Sunday = 6);
+\end{minted}
+Pascal also allows defining subrange types based on enumerated types, e.g., a subtype for workdays.
+\begin{minted}{pascal}
+type WorkDays = Monday .. Friday;
+\end{minted}
+Pascal performs compile-time checks to ensure that only valid enumerated values are assigned to variables of the enumerated type.
+\begin{minted}{pascal}
+var
+    D: Day;
+begin
+    D := Monday; // Valid assignment
+    D := Day(10); // Undefined behavior if range checks are off, runtime error if on
+end;
+\end{minted}
+Arithmetic operations are not directly supported on enumerated types, but they can be converted to their underlying integer representation for such operations.
+\begin{minted}{pascal}
+D := Day(Ord(D) + 1); // Advances to the next day
+\end{minted}
+
+\subsection{Zig}
+Zig has two uses for enumerated types: enums and error sets. Enums are the standard enumerated types as seen in other languages, while error sets are a special kind of enumerated type used for Zig's error handling mechanism.\autocite{zig-reference}
+\subsubsection{Enums}
+Enums in Zig are defined using the \texttt{enum} keyword followed by the enum's variants. By default, Zig automatically assigns the smallest possible integer type to represent the enum based on the number of variants; however, the programmer can explicitly provide the underlying type if desired.Finally, Zig allows the programmer to specify specific values for variants of an enum.\autocite{zig-reference}
+\begin{minted}{zig}
+const Day = enum {
+    Monday,
+    Tuesday,
+    Wednesday,
+    Thursday,
+    Friday,
+    Saturday,
+    Sunday,
+};
+const DayExplicit = enum(u3) {
+    Monday = 0,
+    Tuesday,
+    Wednesday,
+    Thursday,
+    Friday = 4,
+    Saturday,
+    Sunday = 6,
+};
+\end{minted}
+If the value is known at compile-time, Zig performs compile-time checks to ensure that only valid enum variants are assigned to variables of the enum type. If the value is not known at compile-time, Zig performs runtime checks in debug mode to ensure the value is valid, causing a panic if it is not. In release mode, invalid values may lead to undefined behavior.\autocite{zig-reference}
+\begin{minted}{zig}
+var d: Day = .Monday; // Valid assignment
+d = @enumFromInt(10); // Causes compile-time error
+\end{minted}
+Arithmetic operations are not directly supported on enums, but they can be converted to their underlying integer representation for such operations.\autocite{zig-reference}
+\begin{minted}{zig}
+d = @enumFromInt(@intFromEnum(d) + 1); // Advances to the next day
+\end{minted}
+
+\subsubsection{Error Sets}
+Zig's error sets are a specialized form of enumerated types used for error handling. Error sets are defined using the \texttt{error} keyword followed by a list of error names.\autocite{zig-reference}
+\begin{minted}{zig}
+const IOError = error{FileNotFound, PermissionDenied, UnknownError};
+const NetworkError = error{ConnectionLost, Timeout, UnknownError};
+\end{minted}
+Zig performs compile-time checks to ensure that only valid errors from the defined error set are used in error handling constructs.\autocite{zig-reference}
+\begin{minted}{zig}
+fn readFile() IOError!void {
+    return IOError.FileNotFound; // Valid error return
+}
+fn connect() NetworkError!void {
+    return IOError.PermissionDenied; // Causes compile-time error
+}
+\end{minted}
+All error sets in Zig are defined as subsets of the global error set, meaning that Zig allows coercing error sets into super sets. Zig also provides a shortcut for defining an error set of a single value and retrieving that value. \autocite{zig-reference}
+\begin{minted}{zig}
+const MyError = error{A, B};
+const MySuperError = error{A, B, C, D};
+fn func() MySuperError!void {
+    return MyError.A; // Valid coercion
+}
+fn func2() MyError!void {
+    return MySuperError.C; // Causes compile-time error
+}
+fn func3() !void {
+    return error.A; // Equivalent to (error { A }).A
+}
+\end{minted}
+Every error in Zig is assigned a unique value. For example, despite \texttt{IOError.UnknownError} and \texttt{NetworkError.UnknownError} being part of different error sets, they share the same underlying value in the global error set. Error values are represented by default as u16s, allowing 65,535 unique error values. However, the \texttt{--error-limit [num]} compiler flag allows manually setting the maximum number of errors, in which case Zig uses the minimum number of bits required to represent that many errors.\autocite{zig-reference}
+
+\section{Conclusion}
+Every language examined has taken a unique approach to representing and implementing integer subrange types and enumerated types. Ada and Pascal provide nearly identical syntax and semantics, whereas Zig takes a different approach with arbitrary bit-width integers and error sets.
+\begin{table}[H]
+	\centering
+	\begin{tabular}{p{2cm}|p{8cm}|p{2cm}}
+		Language & Implementation                                                                                                                                           & Max Size    \\
+		\hline
+		Ada      & Yes, checks overflow flag and lower and upper bounds directly, explicitly checks for division by zero                                                    & 128 bits    \\
+		\hline
+		Pascal   & If enabled, normalizes to 0 .. (upper - lower) then checks upper bound, larger than 32 bit integers are not checked, does not check for division by zero & 64 bits     \\
+		\hline
+		Zig      & If in debug mode, checks for additional bits set after operation                                                                                         & 65,535 bits \\
+	\end{tabular}
+	\caption{Summary of overflow and range check implementations}
+\end{table}
+
+Overall, Ada provides the safest implementation, with checks for all possible cases, while Pascal provides a more performance-oriented approach that requires range checks to be explicitly enabled and uses the fewest instructions to perform them compared to Ada and Zig.
+
+As for enumerated types, all three languages provide support for them, including the ability to specify the representation of each variant; however, Ada and Pascal allow defining subrange types based on enumerated types, while Zig allows for defining the specific underlying type for the enum itself. Pascal is the only language to allow arithmetic operations on enumerated types directly; however, Ada and Pascal both allow converting to and from the underlying integer representation for such operations.
+
+\newpage
+
+\printbibliography
+
+\end{document}
