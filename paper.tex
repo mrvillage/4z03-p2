@@ -524,7 +524,7 @@ const SmallInt = i4;
 const UnsignedSmallInt = u4;
 const AnotherSmallInt = @intType(false, 4); // unsigned 4-bit integer
 \end{minted}
-Zig performs compile-time checks on assignments and arithmetic operations when the values are known at compile time. In debug mode, Zig performs runtime overflow checks and panics if a value is out of range. When in release mode, Zig does not include range checks, and because integer types are represented as machine integers, the result may contain additional bits, leading to silent overflow.\autocite{zig-reference}
+Zig performs compile-time checks on assignments and arithmetic operations when the values are known at compile-time. In debug mode, Zig performs runtime overflow checks and panics if a value is out of range. When in release mode, Zig does not include range checks, and because integer types are represented as machine integers, the result may contain additional bits, leading to silent overflow.\autocite{zig-reference}
 \begin{minted}{zig}
 var d: SmallInt = 10; // Valid assignment
 d = 15; // Causes compile-time error
@@ -652,7 +652,7 @@ Zig performs multiplication using the \texttt{mul} instruction and otherwise per
 From these experiments, we can summarize Zig's implementation of arbitrary bit-width integer types as follows:
 \begin{itemize}
 	\setlength\itemsep{0em}
-	\item Zig performs compile-time checks on assignments and arithmetic operations when the values are known at compile time.
+	\item Zig performs compile-time checks on assignments and arithmetic operations when the values are known at compile-time.
 	\item In debug mode, Zig performs runtime checks for overflow and causes a panic if a value is out of range. In release mode, these checks are omitted, and overflow may occur silently.
 	\item Arithmetic operations on these types are performed using a machine integer type if small enough (8, 16, 32, or 64 bits, depending on the size).
 	\item Zig optimizes certain arithmetic operations, such as multiplication by constants, into more efficient sequences of instructions
