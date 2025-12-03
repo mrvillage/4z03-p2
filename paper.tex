@@ -43,7 +43,7 @@ Subrange types are a powerful feature in various programming languages that allo
 Integer subrange types define integer types restricted to a specified range of values. For example, a subrange type for possible course grades using the 12-point scale would only allow values from 0 to 12. By using this information, the compiler can enforce constraints on operations involving these types, ensuring that values remain within their defined ranges. Integer subrange types can also optimize memory usage by allocating only the necessary number of bits to represent the valid range of values. In our grade example, we only need 4 bits to represent values from 0 to 12, instead of the typical 32 or 64 bits used for general-purpose integer types.
 
 \subsection{Ada}
-Ada's subrange types are defined with the \texttt{range} keyword and are assigned a machine integer type as their base type, typically 8, 16, 32, 64, or 128 bits, depending on the maximum size of the defined range. Subrange types are limited by the platform-dependent constants \texttt{System.Min\_Int} and \texttt{System.Max\_Int}, which, for GNAT, defines a 128-bit signed integer.\autocite{ada-numerics}
+Ada's subrange types are defined with the \texttt{range} keyword and are assigned a machine integer type as their base type, typically 8, 16, 32, 64, or 128 bits, depending on the maximum size of the defined range. Subrange types are limited by the platform-dependent constants \texttt{System.Min\_Int} and \texttt{System.Max\_Int}, which, for GNAT, defines a 128-bit signed integer.\autocite{ada-numerics} All experiments and code snippets were tested using using the x86-64 gnat 15.2 compiler on \href{https://godbolt.org/}{Compiler Explorer}.
 \begin{minted}{ada}
 type Grade is range 0 .. 12;
 -- Output the size in bits of the Grade subtype
@@ -61,18 +61,43 @@ Arithmetic operations and memory are inherited from the base type.\autocite{ada-
 D := D + 2; -- Valid operation, D now holds 12
 D := D + 3; -- Raises CONSTRAINT_ERROR at runtime
 \end{minted}
-Ada also allows creating arrays with subrange types as indexes, which enables it to optimize away bounds checking for array accesses when the index value is known to be within the defined range.\autocite{ada-arrays}
+Ada also allows creating arrays with subrange types as indices, which enables it to optimize away bounds checking for array accesses when the index value is known to be within the defined range.\autocite{ada-arrays}
 \begin{minted}{ada}
-type Grade_Array is array (Grade) of Integer;
-Grades : Grade_Array;
-D : Grade := 5;
-Grades(D) := 95; -- No bounds checking needed
-Grades(15) := 85; -- Raises CONSTRAINT_ERROR at runtime
-for I in Grade loop
-    Put_Line(Integer'Image(Grades(I))); -- No bounds checking needed
-end loop;
+with Ada.Text_IO; use Ada.Text_IO;
+procedure Example is
+    type Grade_Array is array (Grade) of Integer;
+    Grades : Grade_Array;
+    D : Grade := 5;
+begin
+    Grades(D) := 95; -- No bounds checking needed
+    Grades(15) := 85; -- Raises CONSTRAINT_ERROR at runtime
+    for I in Grade loop
+        Put_Line(Integer'Image(Grades(I))); -- No bounds checking needed
+    end loop;
+    for I in 0 .. 13 loop
+        Put_Line(Integer'Image(Grades(I))); -- Raises compile-time error
+    end loop;
+end Example;
 \end{minted}
-The following is a summary of experiments conducted to understand Ada's implementation of overflow and range checks for subrange types, completed using the x86-64 gnat 15.2 compiler on \href{https://godbolt.org/}{Compiler Explorer}. For all the following experiments, the following Ada code was used with noted changes to the range endpoints and to the operation completed.
+They can also be used without explicitly defining a named type.
+\begin{minted}{ada}
+with Ada.Text_IO; use Ada.Text_IO;
+procedure Example is
+    type Array_Type is array (0 .. 12) of Integer;
+    Grades : Array_Type;
+    D : Integer := 5;
+begin
+    Grades(D) := 95; -- No bounds checking needed, Ada catches out-of-bounds D at compile-time
+    Grades(15) := 85; -- Raises CONSTRAINT_ERROR at runtime
+    for I in 0 .. 12 loop
+        Put_Line(Integer'Image(Grades(I))); -- No bounds checking needed
+    end loop;
+    for I in 0 .. 13 loop
+        Put_Line(Integer'Image(Grades(I))); -- Bounds checking needed, raises CONSTRAINT_ERROR at runtime when I = 13
+    end loop;
+end Example;
+\end{minted}
+The following is a summary of experiments conducted to understand Ada's implementation of overflow and range checks for subrange types. For all experiments, the following Ada code was used with noted changes to the range endpoints and to the operation completed.
 \begin{minted}{ada}
 procedure Example is 
     type Test is range R; -- R is changed per experiment
@@ -318,7 +343,7 @@ From these experiments, we can summarize Ada's implementation of subrange types 
 \end{itemize}
 
 \subsection{Pascal}
-Pascal also supports subrange types via the range operator in type definitions.\autocite{pascal-subranges}
+Pascal also supports subrange types via the range operator in type definitions.\autocite{pascal-subranges} All experiments and code snippets were tested using the x86-64 fpc 3.2.2 compiler on \href{https://godbolt.org/}{Compiler Explorer}.
 \begin{minted}{pascal}
 type Grade = 0 .. 12;
 \end{minted}
@@ -336,20 +361,44 @@ Arithmetic operations on subrange types in Pascal are performed using the base i
 D := D + 2; // Valid operation
 D := D + 3; // Undefined behavior if range checks are off, runtime error if on
 \end{minted}
-Pascal also allows creating arrays using subrange types as indexes. When using a distinct type (such as \texttt{Grade}) as an index, Pascal performs compile-time bounds checking to ensure that the index is in range. However, if the array is declared with an anonymous range (such as \texttt{0 .. 12}), Pascal does not perform any bounds checking unless range checks are enabled.\autocite{pascal-arrays}
+Pascal also allows creating arrays using subrange types as indices. When using a distinct type (such as \texttt{Grade}) as an index, Pascal performs compile-time checks to ensure that index values are valid, raising a warning when range checks are off and a hard error when they are on.
 \begin{minted}{pascal}
 var
+    type Grade = 0 .. 12;
     Grades: array[Grade] of Integer;
     D: Grade;
+    I: Integer;
 begin
     D := 5;
-    Grades[D] := 95; // No bounds checking unless range checks are on
-    Grades[15] := 85; // Undefined behavior if range checks are off, runtime error if on
+    Grades[D] := 95; // No bounds checking
+    // If range checks are off, raises compile time warning and allows out-of-bounds memory write
+    // If range checks are on, raises compile time error
+    Grades[15] := 85;
     for D in Grade do
-        WriteLn(Grades[D]); // No bounds checking unless range checks are on
-end;
+        WriteLn(Grades[D]); // No bounds checking
+    for D := 0 to 14 do
+        WriteLn(Grades[D]); // Raises compile time error if range checks are on or off
+    for I := 0 to 14 do
+        WriteLn(Grades[I]); // No bounds checking unless range checks are on
+end.
 \end{minted}
-The following is a summary of experiments conducted to understand Pascal's implementation of overflow and range checks for subrange types, completed using the x86-64 fpc 3.2.2 compiler on \href{https://godbolt.org/}{Compiler Explorer}. For all the following experiments, the following Pascal code was used, with noted changes to the range endpoints and the operation performed.
+\begin{minted}{pascal}
+var
+    Arr: array[0 .. 12] of Integer;
+    D: Integer;
+begin
+    D := 5;
+    Arr[D] := 95; // No bounds checking
+    // If range checks are off, raises compile time warning and allows out-of-bounds memory write
+    // If range checks are on, raises compile time error
+    // Arr[15] := 85;
+    for D := 0 to 12 do
+        WriteLn(Arr[D]); // No bounds checking unless range checks are on
+    for D := 0 to 14 do
+        WriteLn(Arr[D]); // Raises runtime error if range checks are on
+end.
+\end{minted}
+The following is a summary of experiments conducted to understand Pascal's implementation of overflow and range checks for subrange types. For all experiments, the following Pascal code was used, with noted changes to the range endpoints and the operation performed.
 \begin{minted}{pascal}
 unit output;
 {$RANGECHECKS on}
@@ -518,7 +567,7 @@ From these experiments, we can summarize Pascal's implementation of enumerated s
 \end{itemize}
 
 \subsection{Zig}
-While Zig does not provide support for subrange types in the same way as Ada or Pascal, it does allow defining integer types with arbitrary bit widths (up to 65535 bits) using type literals like \texttt{i4} for a signed 4-bit integer or \texttt{u4} for an unsigned 4-bit integer or through the builtin function \texttt{@intType}.\autocite{zig-reference}
+While Zig does not provide support for subrange types in the same way as Ada or Pascal, it does allow defining integer types with arbitrary bit widths (up to 65535 bits) using type literals like \texttt{i4} for a signed 4-bit integer or \texttt{u4} for an unsigned 4-bit integer or through the builtin function \texttt{@intType}.\autocite{zig-reference} All experiments and code snippets were tested using the x86-64 zig 0.15.2 compiler on \href{https://godbolt.org/}{Compiler Explorer} in debug mode unless otherwise noted.
 \begin{minted}{zig}
 const SmallInt = i4;
 const UnsignedSmallInt = u4;
@@ -534,7 +583,7 @@ Arithmetic operations on these types are performed using the base integer type i
 d = d + 2; // Valid operation
 d = d + 5; // Causes runtime panic in debug mode, overflow in release mode
 \end{minted}
-In Zig, overflow and division-by-zero checks are considered safety-checked Illegal Behavior, meaning they are only checked in debug and release-safe modes. In release-fast or release-small builds, these checks are omitted for performance, and the program may exhibit undefined behavior if such an operation occurs.\autocite{zig-reference} The following is a summary of experiments conducted to understand Zig's implementation of overflow and range checks for arbitrary bit-width integer types, completed using the x86-64 zig 0.15.2 compiler on \href{https://godbolt.org/}{Compiler Explorer} in debug mode. For all the following experiments, the following Zig code was used with noted changes to the type and to the operation completed.
+In Zig, overflow and division-by-zero checks are considered safety-checked Illegal Behavior, meaning they are only checked in debug and release-safe modes. In release-fast or release-small builds, these checks are omitted for performance, and the program may exhibit undefined behavior if such an operation occurs.\autocite{zig-reference} The following is a summary of experiments conducted to understand Zig's implementation of overflow and range checks for arbitrary bit-width integer types. For all experiments, the following Zig code was used with noted changes to the type and to the operation completed.
 \begin{minted}{zig}
 pub fn main() void {
     var D: T = 0; // T is changed per experiment
